@@ -3,8 +3,9 @@
 A little hand-drawn desktop buddy for Windows that does things on your computer: opens apps, creates and
 reorganises files, downloads things, writes and runs code, and shows you folders and pictures.
 
-Works with any model: a local one through [Ollama](https://ollama.com) (default: `deepseek-r1:8b`) or a cloud
-API (OpenAI, DeepSeek, Anthropic, Gemini, OpenRouter, Groq, LM Studio, or any OpenAI-compatible endpoint).
+Works with any model: a local one through [Ollama](https://ollama.com) (default: `deepseek-r1:8b`), your
+ChatGPT plan, or a cloud API (OpenAI, DeepSeek, Anthropic, Gemini, OpenRouter, Groq, LM Studio, or any
+OpenAI-compatible endpoint).
 
 ## Install
 
@@ -17,12 +18,17 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 Needs Python 3.10+. The first launch opens a setup wizard that helps you pick and download a local model
 (it shows which ones fit your GPU) or connect a cloud provider.
 
-To connect a cloud provider, click **Log in…** next to the API key, in the wizard or in Settings:
+To connect a cloud provider, pick it in the wizard or in Settings:
 
-- **OpenRouter:** you sign in in your browser and click Authorize, and Sine gets a key for your account
-  automatically.
-- **OpenAI, DeepSeek, Anthropic, Gemini, Groq:** these don't let other apps sign you in, so Sine opens your
-  provider's API-keys page. Create a key and copy it, and Sine picks it up from the clipboard and tests it.
+- **ChatGPT (your plan):** click **Continue with ChatGPT**, sign in in your browser and allow Sine to use your
+  plan ([Sign in with ChatGPT](https://help.openai.com/en/articles/20001542-using-your-chatgpt-plan-in-other-apps-and-sites)).
+  Needs a Go, Plus, Pro or Business plan; usage counts toward your plan's limits, and you can cap or disconnect
+  Sine in ChatGPT's settings. Sine keeps the sign-in in `%APPDATA%\sine\chatgpt.json`.
+- **OpenRouter:** click **Log in…**, sign in in your browser and click Authorize, and Sine gets a key for your
+  account automatically.
+- **OpenAI, DeepSeek, Anthropic, Gemini, Groq:** click **Log in…** and Sine opens your provider's API-keys page.
+  Create a key and copy it, and Sine picks it up from the clipboard and tests it. (Anthropic doesn't allow
+  other apps to sign in with a Claude Pro/Max plan, so Claude needs an API key.)
 
 ## Using it
 

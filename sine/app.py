@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
     QPushButton, QSpinBox, QSystemTrayIcon, QTextBrowser, QToolButton, QVBoxLayout, QWidget,
 )
 
-from . import config, providers, tools
+from . import chatgpt, config, providers, tools
 from .agent import Agent
 from .login import KeyRow
 from .wizard import SetupWizard
@@ -1056,7 +1056,10 @@ class Sine(QWidget):
         pr = config.PRESETS[name]
         new = {**self.cfg, "preset": name, "kind": pr["kind"], "base_url": pr["base_url"],
                "model": self.cfg.get("models", {}).get(name) or pr["model"]}
-        needs_key = name not in KEYLESS_PRESETS and not self.cfg.get("api_keys", {}).get(name)
+        if name == config.CHATGPT:
+            needs_key = not chatgpt.signed_in()
+        else:
+            needs_key = name not in KEYLESS_PRESETS and not self.cfg.get("api_keys", {}).get(name)
         if needs_key or not new["base_url"] or not new["model"]:
             dlg = SettingsDialog(new)  # fill in the key / URL / model first
             if dlg.exec() != QDialog.Accepted:

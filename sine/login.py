@@ -1,25 +1,23 @@
 """Connect Sine to a cloud provider through the browser.
 
-OpenRouter has a real sign-in for apps (OAuth PKCE): the browser comes back to a one-shot local server with a
-code that's exchanged for a key on the user's account. The other providers don't let third-party apps sign
-in, so Sine opens their API-keys page and picks the key up from the clipboard the moment it's copied.
+- ChatGPT: Sign in with ChatGPT (OpenAI's official flow for open-source apps), runs on the user's plan.
+- OpenRouter: OAuth PKCE; the browser comes back with a code that's exchanged for a key on the user's account.
+- Others don't let third-party apps sign in, so Sine opens their API-keys page and picks the key up from the
+  clipboard the moment it's copied.
 """
-import base64
-import hashlib
-import html
-import http.server
 import json
 import re
-import secrets
 import threading
-import time
 import urllib.parse
 import urllib.request
 import webbrowser
 
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFormLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget
+
+from . import chatgpt, config
+from .loopback import Loopback, pkce, random_token
 
 # preset -> (API-keys page, key pattern)
 KEY_PAGES = {
@@ -30,17 +28,11 @@ KEY_PAGES = {
     "Groq": ("https://console.groq.com/keys", r"gsk_[A-Za-z0-9]{20,}"),
     "Google Gemini": ("https://aistudio.google.com/apikey", r"AIza[0-9A-Za-z_-]{35}"),
 }
-OAUTH_WAIT = 600  # seconds the OpenRouter sign-in stays open
-
-DONE_PAGE = b"""<!doctype html><meta charset=utf-8><title>Sine</title>
-<body style="font:18px sans-serif;text-align:center;margin-top:20vh">
-<p>%s</p><p style="color:#888">You can close this tab.</p>"""
+SIGN_IN_WAIT = 600  # seconds a browser sign-in stays open
 
 
-def _pkce() -> tuple[str, str]:
-    verifier = secrets.token_urlsafe(32)
-    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
-    return verifier, challenge
+def can_log_in(preset: str) -> bool:
+    return preset == config.CHATGPT or preset in KEY_PAGES
 
 
 def _exchange_openrouter(code: str, verifier: str) -> str:
@@ -54,31 +46,52 @@ def _exchange_openrouter(code: str, verifier: str) -> str:
 
 
 class ProviderLogin(QObject):
-    """Opens the provider in the browser and reports the key it gets back (signals arrive on the UI thread)."""
-    got_key = Signal(str, str)  # preset, key
+    """Runs one browser login at a time; signals arrive on the UI thread."""
+    got_key = Signal(str, str)  # preset, key ("" for ChatGPT: tokens live in chatgpt.json)
     status = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.preset: str | None = None
         self._pattern: re.Pattern | None = None
-        self._server: http.server.HTTPServer | None = None
+        self._attempt: object | None = None  # identity of the running browser sign-in
         QGuiApplication.clipboard().dataChanged.connect(self._on_clipboard)
 
-    def start(self, preset: str):
+    def start(self, preset: str, new_account: bool = False):
         self.stop()
-        page, pattern = KEY_PAGES[preset]
         self.preset = preset
-        self._pattern = re.compile(rf"\s*({pattern})\s*")
+        if preset == config.CHATGPT:
+            self._run(self._chatgpt, new_account)
+            self.status.emit("Sign in to ChatGPT in your browser and allow Sine to use your plan.")
+            return
+        page, pattern = KEY_PAGES[preset]
+        self._pattern = re.compile(rf"\s*({pattern})\s*")  # a copied key works for every provider
         if preset == "OpenRouter":
-            self._start_openrouter()
+            self._run(self._openrouter)
+            self.status.emit("Sign in to OpenRouter in your browser and click Authorize.")
         else:
             webbrowser.open(page)
             self.status.emit("Log in, create an API key and copy it. I'll grab it from your clipboard.")
 
     def stop(self):
-        self.preset = self._pattern = None
-        self._server = None  # the serving thread notices and closes its socket
+        self.preset = self._pattern = self._attempt = None  # a running sign-in notices and stops
+
+    def _run(self, flow, *args):
+        attempt = self._attempt = object()
+        preset = self.preset
+
+        def work():
+            alive = lambda: self._attempt is attempt  # noqa: E731
+            try:
+                key = flow(alive, *args)
+            except Exception as e:
+                if alive():
+                    self._attempt = None
+                    self.status.emit(str(e))
+                return
+            self._deliver(preset, key)
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _deliver(self, preset: str, key: str):
         if preset == self.preset:
@@ -92,64 +105,40 @@ class ProviderLogin(QObject):
         if m:
             self._deliver(self.preset, m.group(1))
 
-    def _start_openrouter(self):
-        verifier, challenge = _pkce()
-        state = secrets.token_urlsafe(16)
-        owner = self
-        preset = self.preset
+    @staticmethod
+    def _chatgpt(alive, new_account: bool) -> str:
+        chatgpt.sign_in(webbrowser.open, alive, new_account, SIGN_IN_WAIT)
+        return ""
 
-        class Callback(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-                code = q.get("code", [""])[0]
-                if not code or q.get("state", [""])[0] != state:
-                    self.send_response(404)
-                    self.end_headers()
-                    return
-                try:
-                    key, msg = _exchange_openrouter(code, verifier), "Sine is connected to OpenRouter."
-                except Exception as e:  # shown in the tab and in the dialog
-                    key, msg = None, f"Couldn't finish connecting: {e}"
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(DONE_PAGE % html.escape(msg).encode())
-                server.done = True
-                if key:
-                    owner._deliver(preset, key)
-                else:
-                    owner.status.emit(msg)
+    @staticmethod
+    def _openrouter(alive) -> str:
+        verifier, challenge = pkce()
+        state = random_token()
+        loop = Loopback("/callback", (0,), "localhost")
+        outcome: dict = {}
 
-            def log_message(self, *_):
-                pass
-
-        server = http.server.HTTPServer(("127.0.0.1", 0), Callback)
-        server.timeout = 1
-        server.done = False
-        self._server = server
-        callback = f"http://localhost:{server.server_port}/callback"
-        url = "https://openrouter.ai/auth?" + urllib.parse.urlencode({
-            "callback_url": callback, "code_challenge": challenge, "code_challenge_method": "S256",
-            "state": state, "key_label": "Sine",
-        })
-
-        def serve():
-            deadline = time.time() + OAUTH_WAIT
+        def handle(q: dict) -> str | None:
+            if q.get("state") != state or not q.get("code"):
+                return None
             try:
-                while self._server is server and not server.done and time.time() < deadline:
-                    server.handle_request()
-            finally:
-                server.server_close()
-            if self._server is server and not server.done:
-                self.status.emit("Sign-in timed out. Try again.")
+                outcome["key"] = _exchange_openrouter(q["code"], verifier)
+                return "Sine is connected to OpenRouter."
+            except Exception as e:
+                outcome["error"] = f"Couldn't finish connecting: {e}"
+                return outcome["error"]
 
-        threading.Thread(target=serve, daemon=True).start()
-        webbrowser.open(url)
-        self.status.emit("Sign in to OpenRouter in your browser and click Authorize.")
+        webbrowser.open("https://openrouter.ai/auth?" + urllib.parse.urlencode({
+            "callback_url": loop.uri, "code_challenge": challenge, "code_challenge_method": "S256",
+            "state": state, "key_label": "Sine",
+        }))
+        loop.run(handle, alive, SIGN_IN_WAIT)
+        if "key" in outcome:
+            return outcome["key"]
+        raise RuntimeError(outcome.get("error") or ("Sign-in timed out. Try again." if alive() else "Cancelled."))
 
 
 class KeyRow(QWidget):
-    """API-key field with a "Log in…" button that fills it from the browser."""
+    """API-key field with a browser login button; for ChatGPT, the account status instead of a key."""
     connected = Signal(str)  # preset
 
     def __init__(self, key: str = ""):
@@ -160,12 +149,16 @@ class KeyRow(QWidget):
         row = QHBoxLayout()
         self.edit = QLineEdit(key)
         self.edit.setEchoMode(QLineEdit.Password)
+        self.account = QLabel()
+        self.account.linkActivated.connect(self.on_link)
         self.button = QPushButton("Log in…")
-        self.button.clicked.connect(self.log_in)
+        self.button.clicked.connect(lambda: self.log_in())
         row.addWidget(self.edit, 1)
+        row.addWidget(self.account, 1)
         row.addWidget(self.button)
         self.note = QLabel()
         self.note.setWordWrap(True)
+        self.note.setOpenExternalLinks(True)
         self.note.setStyleSheet("color:#666")
         self.note.hide()
         v.addLayout(row)
@@ -177,21 +170,62 @@ class KeyRow(QWidget):
     def set_preset(self, preset: str):
         self.login.stop()
         self.preset = preset
-        self.button.setVisible(preset in KEY_PAGES)
-        self.button.setToolTip("Sign in with OpenRouter" if preset == "OpenRouter"
+        is_chatgpt = preset == config.CHATGPT
+        self.edit.setVisible(not is_chatgpt)
+        self.account.setVisible(is_chatgpt)
+        self.button.setVisible(can_log_in(preset))
+        self.button.setText("Continue with ChatGPT" if is_chatgpt else "Log in…")
+        self.button.setToolTip("" if is_chatgpt else "Sign in with OpenRouter" if preset == "OpenRouter"
                                else f"Open {preset}'s API-keys page; copy a key and it's filled in")
         self.note.hide()
+        self._relabel()
+        if is_chatgpt:
+            self.show_account()
+
+    def _relabel(self):
+        form = self.parentWidget().layout() if self.parentWidget() else None
+        label = form.labelForField(self) if isinstance(form, QFormLayout) else None
+        if label:
+            label.setText("Account" if self.preset == config.CHATGPT else "API key")
+
+    def showEvent(self, e):  # the form row exists by now
+        self._relabel()
+        super().showEvent(e)
+
+    def show_account(self):
+        rec = chatgpt.account()
+        if chatgpt.signed_in():
+            self.account.setText(f"Signed in as <b>{rec.get('email') or 'ChatGPT'}</b> · "
+                                 f"<a href='out'>sign out</a> · <a href='other'>another account</a>")
+            self.button.hide()
+        else:
+            self.account.setText("Not signed in" + (" · <a href='other'>another account</a>" if rec else ""))
+            self.button.show()
+
+    def on_link(self, which: str):
+        if which == "other":
+            self.log_in(new_account=True)
+        elif which == "out":
+            confirmed = chatgpt.sign_out()
+            self.show_account()
+            self.show_note("Signed out." if confirmed else
+                           "Signed out here, but ChatGPT didn't confirm. You can disconnect Sine in "
+                           "<a href='https://chatgpt.com/settings'>ChatGPT settings</a>.")
 
     def show_note(self, text: str):
         self.note.setText(text)
         self.note.show()
 
-    def log_in(self):
-        self.login.start(self.preset)
+    def log_in(self, new_account: bool = False):
+        self.login.start(self.preset, new_account)
 
     def on_key(self, preset: str, key: str):
-        self.edit.setText(key)
-        self.show_note(f"✓ Connected to {preset}.")
+        if preset == config.CHATGPT:
+            self.show_account()
+            self.show_note(f"✓ Connected · <a href='{chatgpt.USAGE_URL}'>plan usage</a>")
+        else:
+            self.edit.setText(key)
+            self.show_note(f"✓ Connected to {preset}.")
         w = self.window()
         w.raise_()
         w.activateWindow()

@@ -5,6 +5,7 @@ kinds:
   openai     any OpenAI-compatible /chat/completions endpoint
              (OpenAI, DeepSeek API, OpenRouter, Groq, Gemini, LM Studio, ...)
   anthropic  Anthropic /v1/messages
+  chatgpt    the user's ChatGPT plan via Sign in with ChatGPT + the Responses API (see chatgpt.py)
 """
 import json
 import os
@@ -17,7 +18,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from . import config
+from . import chatgpt, config
 
 THINK_RE = re.compile(r"<think>.*?</think>", re.S)
 
@@ -170,7 +171,100 @@ def chat(cfg: dict, messages: list[dict]) -> str:
                                    {"x-api-key": key, "anthropic-version": "2023-06-01"}, "thinking", base, model)
         return _clean("".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text"))
 
+    if kind == "chatgpt":
+        system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
+        body = {
+            "model": model,
+            "instructions": system,
+            "input": [{"role": m["role"], "content": m["content"]} for m in messages if m["role"] != "system"],
+            "store": False,
+            "stream": True,
+            "reasoning": {"effort": effort},
+        }
+        if (base, model, "reasoning") in _unsupported:
+            body.pop("reasoning")
+        try:
+            return _clean(_chatgpt_responses(f"{base}/responses", body))
+        except _Unsupported as e:
+            if e.param != "reasoning" or "reasoning" not in body:
+                raise ProviderError(str(e)) from None
+            _unsupported.add((base, model, "reasoning"))
+            body.pop("reasoning")
+            return _clean(_chatgpt_responses(f"{base}/responses", body))
+
     raise ProviderError(f"Unknown provider kind: {kind}")
+
+
+class _Unsupported(ProviderError):
+    def __init__(self, msg: str, param: str | None):
+        super().__init__(msg)
+        self.param = param
+
+
+CHATGPT_ERRORS = {
+    "subscription_sharing_usage_limit_exceeded":
+        f"You've hit your ChatGPT usage limit for Sine. Check {chatgpt.USAGE_URL}",
+    "subscription_sharing_user_not_eligible":
+        "Your ChatGPT plan can't be used in apps (it needs Go, Plus, Pro or Business, and your workspace may block it).",
+    "subscription_sharing_usage_unavailable": "ChatGPT couldn't check your usage right now. Try again in a bit.",
+    "subscription_sharing_user_unavailable": "ChatGPT is temporarily unavailable. Try again in a bit.",
+    "subscription_sharing_invalid_user": "ChatGPT didn't accept the sign-in. Sign in again in Settings.",
+}
+
+
+def _chatgpt_error(status: int | None, err: dict) -> ProviderError:
+    code, param = err.get("code"), err.get("param")
+    detail = err.get("message") or err.get("detail") or ""
+    if code == "subscription_sharing_unsupported_capability":
+        return _Unsupported(f"ChatGPT doesn't support {param or 'part of this request'}: {detail}", param)
+    if code in CHATGPT_ERRORS:
+        return ProviderError(CHATGPT_ERRORS[code])
+    if status == 401:
+        return ProviderError("ChatGPT didn't accept the sign-in. Sign in again in Settings.")
+    return ProviderError(f"ChatGPT error{f' {status}' if status else ''}: {code or ''} {detail}".strip())
+
+
+def _chatgpt_responses(url: str, body: dict) -> str:
+    """POST a streaming Responses request with the ChatGPT access token; returns the output text."""
+    try:
+        token = chatgpt.access_token()
+    except (chatgpt.NotSignedIn, ConnectionError) as e:
+        raise ProviderError(str(e)) from None
+    req = urllib.request.Request(url, json.dumps(body).encode(), {
+        "Authorization": f"Bearer {token}", "Content-Type": "application/json", "Accept": "text/event-stream",
+    })
+    try:
+        resp = urllib.request.urlopen(req, timeout=900)
+    except urllib.error.HTTPError as e:
+        try:
+            data = json.loads(e.read())
+        except ValueError:
+            data = {}
+        raise _chatgpt_error(e.code, data.get("error") if isinstance(data.get("error"), dict) else data) from None
+    except urllib.error.URLError as e:
+        raise ProviderError(f"Can't reach ChatGPT: {e.reason}") from None
+    text: list[str] = []
+    with resp:
+        for raw in resp:
+            line = raw.decode("utf-8", "replace").strip()
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                break
+            ev = json.loads(payload)
+            kind = ev.get("type")
+            if kind == "response.output_text.delta":
+                text.append(ev.get("delta", ""))
+            elif kind == "response.completed":
+                return "".join(text)
+            elif kind in ("response.failed", "response.incomplete", "error"):
+                err = (ev.get("response") or {}).get("error") or ev.get("error") or ev
+                if kind == "response.incomplete":
+                    reason = ((ev.get("response") or {}).get("incomplete_details") or {}).get("reason")
+                    err = {"code": "incomplete", "message": reason or ""}
+                raise _chatgpt_error(None, err if isinstance(err, dict) else {"message": str(err)})
+    raise ProviderError("ChatGPT stopped before finishing the reply.")
 
 
 def ollama_installed() -> bool:
@@ -207,6 +301,10 @@ def list_models(cfg: dict) -> list[str]:
             ensure_ollama(cfg)
             with urllib.request.urlopen(f"{base}/api/tags", timeout=3) as r:
                 return [m["name"] for m in json.load(r)["models"]]
+        if cfg["kind"] == "chatgpt":  # the account's own catalog, in the server's order
+            req = urllib.request.Request(f"{base}/models", headers={"Authorization": f"Bearer {chatgpt.access_token()}"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return [m["slug"] for m in json.load(r)["models"] if m.get("visibility") == "list"]
         headers = {"Authorization": f"Bearer {key}"} if key else {}
         if cfg["kind"] == "anthropic":
             headers = {"x-api-key": key, "anthropic-version": "2023-06-01"}

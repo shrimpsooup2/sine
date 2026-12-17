@@ -57,7 +57,8 @@ class WelcomePage(QWizardPage):
         self.setSubTitle("First, give me a brain. Which kind of model should I use?")
         v = QVBoxLayout(self)
         self.local = QRadioButton("A local model on this PC (free, private, works offline, uses your GPU)")
-        self.cloud = QRadioButton("A cloud model with an API key (OpenAI, DeepSeek, Anthropic, Gemini, OpenRouter, Groq…)")
+        self.cloud = QRadioButton("A cloud model: your ChatGPT plan, or an account with OpenAI, DeepSeek, Anthropic, "
+                                  "Gemini, OpenRouter, Groq…")
         self.local.setChecked(True)
         v.addWidget(self.local)
         v.addWidget(self.cloud)
@@ -211,7 +212,7 @@ class CloudPage(QWizardPage):
         super().__init__()
         self.cfg = cfg
         self.setTitle("Cloud model")
-        self.setSubTitle("Log in to your provider or paste an API key. It's stored only on this PC.")
+        self.setSubTitle("Sign in with your provider or paste an API key. It's stored only on this PC.")
         f = QFormLayout(self)
         self.preset = QComboBox()
         self.preset.addItems([n for n, p in config.PRESETS.items() if p["kind"] != "ollama"])
@@ -268,7 +269,7 @@ class CloudPage(QWizardPage):
         cur = self.model.currentText()
         self.model.clear()
         self.model.addItems(models)
-        self.model.setCurrentText(cur)
+        self.model.setCurrentText(cur if cur in models or not models else models[0])
         self.result.setText(f"{len(models)} models found." if models else "Couldn't list models (check key/URL).")
 
     def test(self):

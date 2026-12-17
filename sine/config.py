@@ -8,8 +8,10 @@ CONFIG_PATH = CONFIG_DIR / "config.json"
 WORKSPACE = Path.home() / "sine-workspace"
 
 # Presets shown in the settings window. "kind" picks the wire protocol.
+CHATGPT = "ChatGPT (your plan)"
 PRESETS = {
     "Ollama (local)": {"kind": "ollama", "base_url": "http://localhost:11434", "model": "deepseek-r1:8b"},
+    CHATGPT: {"kind": "chatgpt", "base_url": "https://api.openai.com/v1", "model": ""},
     "OpenAI": {"kind": "openai", "base_url": "https://api.openai.com/v1", "model": "gpt-4o-mini"},
     "DeepSeek API": {"kind": "openai", "base_url": "https://api.deepseek.com/v1", "model": "deepseek-chat"},
     "Anthropic": {"kind": "anthropic", "base_url": "https://api.anthropic.com", "model": "claude-sonnet-4-5"},
