@@ -11,7 +11,7 @@ import time
 
 from . import providers, tools
 
-MAX_STEPS = 15
+MAX_STEPS = {"low": 6, "medium": 15, "high": 30}  # model round-trips per request, by effort
 HISTORY_LIMIT = 40  # messages kept between requests (system prompt not counted)
 
 FENCE_RE = re.compile(r"```(?:tool|json)?\s*(\{.*?\})\s*```", re.S)
@@ -160,7 +160,7 @@ class Agent:
         used: set[str] = set()     # tool names run for this request
         repeats = 0
         nudges = 0
-        for _ in range(MAX_STEPS):
+        for _ in range(MAX_STEPS.get(cfg.get("effort"), MAX_STEPS["medium"])):
             reply = providers.chat(cfg, [{"role": "system", "content": system_prompt()}, *self.history])
             if self.cancel.is_set():
                 return "Okay, stopped."

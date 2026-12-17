@@ -26,7 +26,8 @@ DEFAULTS = {
     "base_url": "http://localhost:11434",
     "model": "deepseek-r1:8b",
     "api_keys": {},          # preset name -> key, so switching presets keeps keys
-    "think": False,          # ollama: let reasoning models think before answering
+    "models": {},            # preset name -> last model used with it
+    "effort": "medium",      # low / medium / high: step budget + reasoning (see providers.chat)
     "num_ctx": 16384,        # ollama context window
     # Env for the `ollama serve` Sine starts when Ollama isn't running. Vulkan because this
     # PC's NVIDIA driver (560.94) is too old for Ollama's CUDA build; remove after a driver update.
@@ -44,6 +45,7 @@ def load() -> dict:
         cfg.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
     except (OSError, ValueError):
         pass
+    cfg.pop("think", None)  # replaced by "effort"
     return cfg
 
 

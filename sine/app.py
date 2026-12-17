@@ -11,11 +11,13 @@ import winreg
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import (
+    QAction, QActionGroup, QColor, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPen, QPixmap,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileSystemModel,
-    QFormLayout, QHBoxLayout, QLabel, QLineEdit, QListView, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
-    QSpinBox, QSystemTrayIcon, QTextBrowser, QToolButton, QVBoxLayout, QWidget,
+    QFormLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListView, QMenu, QMessageBox, QPlainTextEdit,
+    QPushButton, QSpinBox, QSystemTrayIcon, QTextBrowser, QToolButton, QVBoxLayout, QWidget,
 )
 
 from . import config, providers, tools
@@ -25,6 +27,12 @@ from .wizard import SetupWizard
 IDLE, PROMPT, THINKING, REPLY = "idle", "prompt", "thinking", "reply"
 PEEK = "peek"  # still working; the sine mouth is opened to show what it's doing
 PEEK_MAX_TEXT_H = 220
+EFFORT_LABELS = {
+    "low": "Low: quick, up to 6 steps",
+    "medium": "Medium: up to 15 steps",
+    "high": "High: thinks first, up to 30 steps (slower)",
+}
+KEYLESS_PRESETS = {"Ollama (local)", "LM Studio (local)"}
 
 # Body sizes (logical px), proportions taken from the sketches.
 IDLE_W, IDLE_H = 230, 56
@@ -163,6 +171,7 @@ class Bridge(QObject):
     confirm_req = Signal(str, object)
     panel = Signal(str, str)
     hotword = Signal()
+    models_ready = Signal(str, object)  # preset, [model names]
 
 
 # ------------------------------------------------------------------ panels shown in the reply mouth
@@ -288,6 +297,12 @@ class Sine(QWidget):
         self.state = IDLE
         self.peek_timer = QTimer(self, singleShot=True, timeout=self.toggle_peek)
         self.swallow_release = False  # the release that follows a double-click isn't a click
+        self.attachments: list[str] = []  # files dropped on Sine for the next request
+        self.catching = False             # a file drag is hovering over Sine
+        self.opened_for_drag = False
+        self.model_cache: dict[str, list[str]] = {}
+        self.fetching_models: set[str] = set()
+        self._model_menu: QMenu | None = None
         self.t0 = time.time()
         self.shape_seed = 1
         self.face = {}
@@ -315,6 +330,7 @@ class Sine(QWidget):
         self.bridge.confirm_req.connect(self.on_confirm)
         self.bridge.hotword.connect(self.on_hotword)
         self.bridge.panel.connect(self.on_panel)
+        self.bridge.models_ready.connect(self.on_models_ready)
         self.agent = Agent(lambda: dict(self.cfg), self.bridge.activity.emit, self.confirm_from_worker,
                            self.bridge.panel.emit)
 
@@ -328,7 +344,15 @@ class Sine(QWidget):
         self.entry.document().setDocumentMargin(0)
         self.entry.textChanged.connect(self.on_entry_changed)
         self.entry.installEventFilter(self)
+        self.entry.setAcceptDrops(False)  # drops go to Sine itself (as attachments)
         self.entry.hide()
+
+        self.attach_label = QLabel(self)
+        self.attach_label.setFont(QFont(TEXT_FONT, 9))
+        self.attach_label.setStyleSheet("QLabel{color:#555;background:transparent}")
+        self.attach_label.linkActivated.connect(lambda _: self.clear_attachments())
+        self.attach_label.hide()
+        self.setAcceptDrops(True)
 
         self.reply = QTextBrowser(self)
         self.reply.setOpenExternalLinks(True)
@@ -342,6 +366,7 @@ class Sine(QWidget):
             "QScrollBar::add-line,QScrollBar::sub-line{height:0}"
         )
         self.reply.viewport().installEventFilter(self)
+        self.reply.setAcceptDrops(False)
         self.reply.hide()
 
         self.tick = QTimer(self, interval=33, timeout=self.on_tick)
@@ -407,6 +432,9 @@ class Sine(QWidget):
     def bubble_text_h(self) -> float:
         return QFontMetrics(self.entry.font()).lineSpacing() * self.bubble_lines
 
+    def attach_h(self) -> int:
+        return QFontMetrics(self.attach_label.font()).height() + 4 if self.attachments else 0
+
     def compute_rects(self) -> dict[str, QRectF]:
         """Everything in screen coordinates."""
         w, h = self.body_size()
@@ -423,7 +451,7 @@ class Sine(QWidget):
 
     def place_bubble(self, body: QRectF, g: QRectF) -> dict[str, QRectF]:
         """Put the prompt bubble toward the open part of the screen; the ear faces it."""
-        bh = self.bubble_text_h() + 30
+        bh = self.bubble_text_h() + 30 + self.attach_h()
         toward_left = body.center().x() > g.center().x()
         lower_half = body.center().y() > g.center().y()
         # sit a little above when Sine is low on screen, a little below when high
@@ -470,7 +498,9 @@ class Sine(QWidget):
         self.setGeometry(box)
         if self.state == PROMPT:
             b = self.local(self.rects["bubble"])
-            self.entry.setGeometry(QRect(int(b.left() + 18), int(b.top() + 14), int(b.width() - 36),
+            ah = self.attach_h()
+            self.attach_label.setGeometry(int(b.left() + 18), int(b.top() + 12), int(b.width() - 36), ah)
+            self.entry.setGeometry(QRect(int(b.left() + 18), int(b.top() + 14 + ah), int(b.width() - 36),
                                          int(self.bubble_text_h() + 4)))
         if self.state in (REPLY, PEEK):
             b = self.local(self.rects["body"])
@@ -489,6 +519,7 @@ class Sine(QWidget):
     def set_state(self, s: str):
         self.state = s
         self.entry.setVisible(s == PROMPT)
+        self.attach_label.setVisible(s == PROMPT and bool(self.attachments))
         self.reply.setVisible(s in (REPLY, PEEK))
         if s != REPLY and self.panel:
             self.panel.deleteLater()
@@ -563,6 +594,13 @@ class Sine(QWidget):
             bottom = self.sine_line(l, r, y0 + h - 16, t + 1.7, ends=0.45, flip=True)
             p.setBrush(PAPER)
             p.drawPath(path_through(jittered_line(top + bottom[::-1], rng, 0.3, step=6), close=True))
+        elif self.state == PROMPT and self.catching:  # a file is hovering: wide eyes, mouth open to catch it
+            p.setBrush(INK)
+            p.drawEllipse(QPointF(x0 + 0.36 * w, y0 + 0.3 * h), 3.4, 3.4)
+            p.drawEllipse(QPointF(x0 + 0.6 * w, y0 + 0.3 * h), 3.4, 3.4)
+            gulp, _ = sketch_box(QRectF(x0 + 0.38 * w, y0 + 0.5 * h, 0.2 * w, 0.32 * h), rng, 2.0, 1.5)
+            p.setBrush(PAPER)
+            p.drawPath(gulp)
         elif self.state == PROMPT:  # eyes glance toward the ear / bubble
             ex = 0.2 if self.ear_side == "left" else 0.55
             eye(ex + rng.uniform(-0.01, 0.01), 0.42)
@@ -755,6 +793,7 @@ class Sine(QWidget):
             if t == ev.Type.KeyPress:
                 if ev.key() == Qt.Key_Escape:
                     self.entry.clear()
+                    self.attachments.clear()
                     self.set_state(IDLE)
                     return True
                 if ev.key() in (Qt.Key_Return, Qt.Key_Enter) and not ev.modifiers() & Qt.ShiftModifier:
@@ -775,8 +814,74 @@ class Sine(QWidget):
         return False
 
     def _collapse_empty_prompt(self):
-        if self.state == PROMPT and not self.entry.hasFocus() and not self.entry.toPlainText().strip():
+        if (self.state == PROMPT and not self.entry.hasFocus() and not self.entry.toPlainText().strip()
+                and not self.attachments and not self.catching):
             self.set_state(IDLE)
+
+    # ---------------------------------------------------------------- dropping files on Sine
+    @staticmethod
+    def _dropped_paths(mime) -> list[str]:
+        return [u.toLocalFile() for u in mime.urls() if u.isLocalFile()] if mime.hasUrls() else []
+
+    def dragEnterEvent(self, e):
+        if self.busy or not self._dropped_paths(e.mimeData()):
+            e.ignore()
+            return
+        e.acceptProposedAction()
+        self.catching = True
+        if self.state != PROMPT:
+            self.opened_for_drag = True
+            self.set_state(PROMPT)
+        self.reshape()
+        self.update()
+
+    def dragMoveEvent(self, e):
+        e.acceptProposedAction()
+
+    def dragLeaveEvent(self, _):
+        self.catching = False
+        if self.opened_for_drag and not self.attachments and not self.entry.toPlainText().strip():
+            self.set_state(IDLE)
+        self.opened_for_drag = False
+        self.update()
+
+    def dropEvent(self, e):
+        self.catching = self.opened_for_drag = False
+        for p in self._dropped_paths(e.mimeData()):
+            p = str(Path(p))
+            if p not in self.attachments:
+                self.attachments.append(p)
+        e.acceptProposedAction()
+        self.update_attachments()
+        self.open_prompt()
+
+    def update_attachments(self):
+        names = [Path(p).name or p for p in self.attachments]
+        shown = ", ".join(names[:3]) + (f" +{len(names) - 3}" if len(names) > 3 else "")
+        fm = QFontMetrics(self.attach_label.font())
+        shown = fm.elidedText(shown, Qt.ElideRight, BUBBLE_W - 70)
+        self.attach_label.setText(f"📎 {html.escape(shown)} &nbsp;<a href='clear' style='color:#888'>✕</a>")
+        self.attach_label.setToolTip("\n".join(self.attachments))
+        self.attach_label.setVisible(self.state == PROMPT and bool(self.attachments))
+        self.entry.setPlaceholderText("what should i do with these?" if self.attachments else "what should i do?")
+        self.reshape()
+        self.relayout()
+
+    def clear_attachments(self):
+        self.attachments.clear()
+        self.update_attachments()
+        self.entry.setFocus()
+
+    def attachment_note(self) -> str:
+        rows = []
+        for p in self.attachments:
+            path = Path(p)
+            try:
+                kind = "folder" if path.is_dir() else f"{path.stat().st_size:,} bytes"
+            except OSError:
+                kind = "missing"
+            rows.append(f"- {p} ({kind})")
+        return "\n\n(The user dropped these files on you:\n" + "\n".join(rows) + ")"
 
     # ---------------------------------------------------------------- prompting
     def on_entry_changed(self):
@@ -816,8 +921,12 @@ class Sine(QWidget):
 
     def submit(self):
         text = self.entry.toPlainText().strip()
-        if not text:
+        if not text and not self.attachments:
             return
+        if self.attachments:
+            text = (text or "Have a look at these.") + self.attachment_note()
+            self.attachments.clear()
+            self.update_attachments()
         self.entry.clear()
         self.busy = True
         self.pending_panel = None
@@ -907,6 +1016,10 @@ class Sine(QWidget):
             m.addAction("Browse files…", self.browse)
         m.addAction("New chat", self.new_chat)
         m.addSeparator()
+        m.addMenu(self.provider_menu(m))
+        m.addMenu(self.model_menu(m))
+        m.addMenu(self.effort_menu(m))
+        m.addSeparator()
         m.addAction("Settings…", self.open_settings)
         m.addAction("Setup wizard…", self.open_wizard)
         m.addAction("Open memory", lambda: os.startfile(self._ensure_file(tools.MEMORY_PATH)))
@@ -919,6 +1032,102 @@ class Sine(QWidget):
         m.addAction("Quit", QApplication.quit)
         self._menu = m  # keep alive
         return m
+
+    # ---------------------------------------------------------------- provider / model / effort
+    def save_cfg(self, **changes):
+        self.cfg.update(changes)
+        config.save(self.cfg)
+
+    def provider_menu(self, parent: QMenu) -> QMenu:
+        pm = QMenu(f"Provider: {self.cfg.get('preset')}", parent)
+        group = QActionGroup(pm)
+        for name in config.PRESETS:
+            a = pm.addAction(name)
+            a.setCheckable(True)
+            a.setChecked(name == self.cfg.get("preset"))
+            group.addAction(a)
+            a.triggered.connect(lambda _=False, n=name: self.switch_provider(n))
+        return pm
+
+    def switch_provider(self, name: str):
+        if name == self.cfg.get("preset"):
+            return
+        pr = config.PRESETS[name]
+        new = {**self.cfg, "preset": name, "kind": pr["kind"], "base_url": pr["base_url"],
+               "model": self.cfg.get("models", {}).get(name) or pr["model"]}
+        needs_key = name not in KEYLESS_PRESETS and not self.cfg.get("api_keys", {}).get(name)
+        if needs_key or not new["base_url"] or not new["model"]:
+            dlg = SettingsDialog(new)  # fill in the key / URL / model first
+            if dlg.exec() != QDialog.Accepted:
+                return
+            new = dlg.result_cfg
+        self.cfg = new
+        config.save(self.cfg)
+
+    def model_menu(self, parent: QMenu) -> QMenu:
+        mm = QMenu(f"Model: {self.cfg.get('model') or '(none)'}", parent)
+        mm.aboutToShow.connect(lambda: self.fill_model_menu(mm))
+        self._model_menu = mm
+        self.fetch_models()  # start now so the list is likely ready by the time the submenu opens
+        return mm
+
+    def fetch_models(self):
+        preset = self.cfg.get("preset", "")
+        if preset in self.model_cache or preset in self.fetching_models:
+            return
+        self.fetching_models.add(preset)
+        cfg = dict(self.cfg)
+        threading.Thread(target=lambda: self.bridge.models_ready.emit(preset, providers.list_models(cfg)),
+                         daemon=True).start()
+
+    def on_models_ready(self, preset: str, models: list):
+        self.fetching_models.discard(preset)
+        self.model_cache[preset] = models
+        mm = self._model_menu
+        try:
+            if mm is not None and mm.isVisible():
+                self.fill_model_menu(mm)
+        except RuntimeError:  # menu already destroyed
+            pass
+
+    def fill_model_menu(self, mm: QMenu):
+        mm.clear()
+        preset, current = self.cfg.get("preset", ""), self.cfg.get("model", "")
+        models = self.model_cache.get(preset, [])
+        names = ([current] if current and current not in models else []) + models
+        group = QActionGroup(mm)
+        for name in names:
+            a = mm.addAction(name)
+            a.setCheckable(True)
+            a.setChecked(name == current)
+            group.addAction(a)
+            a.triggered.connect(lambda _=False, n=name: self.set_model(n))
+        if preset in self.fetching_models:
+            mm.addAction("loading models…").setEnabled(False)
+        mm.addSeparator()
+        mm.addAction("Other model…", self.ask_model)
+        if self.cfg.get("kind") == "ollama":
+            mm.addAction("Download more models…", self.open_wizard)
+
+    def set_model(self, name: str):
+        self.save_cfg(model=name, models={**self.cfg.get("models", {}), self.cfg.get("preset", ""): name})
+
+    def ask_model(self):
+        name, ok = QInputDialog.getText(None, "Sine", f"Model name for {self.cfg.get('preset')}:",
+                                        text=self.cfg.get("model", ""))
+        if ok and name.strip():
+            self.set_model(name.strip())
+
+    def effort_menu(self, parent: QMenu) -> QMenu:
+        em = QMenu(f"Effort: {self.cfg.get('effort', 'medium')}", parent)
+        group = QActionGroup(em)
+        for e in providers.EFFORTS:
+            a = em.addAction(EFFORT_LABELS[e])
+            a.setCheckable(True)
+            a.setChecked(e == self.cfg.get("effort", "medium"))
+            group.addAction(a)
+            a.triggered.connect(lambda _=False, v=e: self.save_cfg(effort=v))
+        return em
 
     @staticmethod
     def _ensure_file(p: Path) -> str:
@@ -973,12 +1182,14 @@ class Sine(QWidget):
         if dlg.exec() == QDialog.Accepted:
             self.cfg = dlg.result_cfg
             config.save(self.cfg)
+            self.model_cache.clear()  # URL / key may have changed
 
     def open_wizard(self):
         wiz = SetupWizard(self.cfg, startup_enabled, set_startup)
         if wiz.exec() == QDialog.Accepted:
             self.cfg = wiz.result_cfg()
             config.save(self.cfg)
+            self.model_cache.clear()  # new downloads
 
 
 # ------------------------------------------------------------------ settings
@@ -1011,8 +1222,10 @@ class SettingsDialog(QDialog):
         self.ctx.setRange(2048, 262144)
         self.ctx.setSingleStep(4096)
         self.ctx.setValue(int(cfg.get("num_ctx", 16384)))
-        self.think = QCheckBox("let reasoning models think first (much slower, a bit smarter)")
-        self.think.setChecked(bool(cfg.get("think")))
+        self.effort = QComboBox()
+        for e in providers.EFFORTS:
+            self.effort.addItem(EFFORT_LABELS[e], e)
+        self.effort.setCurrentIndex(providers.EFFORTS.index(cfg.get("effort", "medium")))
         self.confirm = QCheckBox("ask before deleting / overwriting / risky commands")
         self.confirm.setChecked(bool(cfg.get("confirm_risky", True)))
         self.hotword = QLineEdit(cfg.get("hotword", "@sine"))
@@ -1021,8 +1234,8 @@ class SettingsDialog(QDialog):
         f.addRow("Base URL", self.base)
         f.addRow("API key", self.key)
         f.addRow("Model", mrow)
+        f.addRow("Effort", self.effort)
         f.addRow("Context (Ollama)", self.ctx)
-        f.addRow("", self.think)
         f.addRow("", self.confirm)
         f.addRow("Hotword", self.hotword)
         bb = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
@@ -1037,9 +1250,7 @@ class SettingsDialog(QDialog):
         return config.PRESETS[self.preset.currentText()]["kind"]
 
     def sync_enabled(self):
-        local = self.kind() == "ollama"
-        self.ctx.setEnabled(local)
-        self.think.setEnabled(local)
+        self.ctx.setEnabled(self.kind() == "ollama")
 
     def on_preset(self, name: str):
         self.keys[self.last_preset] = self.key.text().strip()
@@ -1047,21 +1258,23 @@ class SettingsDialog(QDialog):
         pr = config.PRESETS[name]
         self.base.setText(pr["base_url"])
         self.model.clear()
-        self.model.setCurrentText(pr["model"])
+        self.model.setCurrentText(self.cfg.get("models", {}).get(name) or pr["model"])
         self.key.setText(self.keys.get(name, ""))
         self.sync_enabled()
 
     def current(self) -> dict:
-        self.keys[self.preset.currentText()] = self.key.text().strip()
+        preset, model = self.preset.currentText(), self.model.currentText().strip()
+        self.keys[preset] = self.key.text().strip()
         return {
             **self.cfg,
-            "preset": self.preset.currentText(),
+            "preset": preset,
             "kind": self.kind(),
             "base_url": self.base.text().strip(),
-            "model": self.model.currentText().strip(),
+            "model": model,
+            "models": {**self.cfg.get("models", {}), preset: model},
             "api_keys": {k: v for k, v in self.keys.items() if v},
             "num_ctx": self.ctx.value(),
-            "think": self.think.isChecked(),
+            "effort": self.effort.currentData(),
             "confirm_risky": self.confirm.isChecked(),
             "hotword": self.hotword.text().strip() or "@sine",
         }

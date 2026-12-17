@@ -326,6 +326,7 @@ class SetupWizard(QWizard):
     def result_cfg(self) -> dict:
         cfg = dict(self.cfg)
         (self.local if self.welcome.local.isChecked() else self.cloud).apply(cfg)
+        cfg["models"] = {**cfg.get("models", {}), cfg["preset"]: cfg["model"]}
         self.finish.apply(cfg)
         cfg["setup_done"] = True
         return cfg

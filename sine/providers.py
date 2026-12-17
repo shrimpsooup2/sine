@@ -69,6 +69,32 @@ def ensure_ollama(cfg: dict) -> None:
     raise ProviderError("Started Ollama but it didn't come up on " + base)
 
 
+EFFORTS = ("low", "medium", "high")
+# Anthropic extended-thinking budget per effort (None = off)
+ANTHROPIC_THINKING = {"low": None, "medium": 2048, "high": 8192}
+
+_unsupported: set[tuple[str, str, str]] = set()  # (base, model, param) the server rejected
+
+
+def _post_with_optional(url: str, body: dict, headers: dict, param: str, base: str, model: str) -> dict:
+    """POST, dropping an optional `param` if this server/model rejects it (and remembering that)."""
+    tag = (base, model, param)
+    if tag in _unsupported:
+        body.pop(param, None)
+    if param not in body:
+        return _post(url, body, headers)
+    try:
+        return _post(url, body, headers)
+    except ProviderError as e:
+        msg = str(e).lower()
+        if "http 4" not in msg or not (param.split("_")[0] in msg or "unsupported" in msg or "unknown" in msg
+                                       or "unrecognized" in msg or "extra" in msg):
+            raise
+        _unsupported.add(tag)
+        body.pop(param)
+        return _post(url, body, headers)
+
+
 _thinking_models: dict[str, bool] = {}
 
 
@@ -95,34 +121,31 @@ def chat(cfg: dict, messages: list[dict]) -> str:
     base = cfg["base_url"].rstrip("/")
     model = cfg["model"]
     key = config.api_key(cfg)
+    effort = cfg.get("effort", "medium")
     if not model:
-        raise ProviderError("No model set. Right-click Sine → Settings.")
+        raise ProviderError("No model set. Right-click Sine → Model.")
 
     if kind == "ollama":
         ensure_ollama(cfg)
+        think = effort == "high"  # local reasoning can take minutes per step, so only on high
         body = {
             "model": model,
             "messages": messages,
             "stream": False,
             "options": {"num_ctx": int(cfg.get("num_ctx", 16384)), "temperature": 0.3},
-            "think": bool(cfg.get("think")),
+            "think": think,
         }
-        if not cfg.get("think") and _ollama_can_think(base, model):
+        if not think and _ollama_can_think(base, model):
             # Some reasoning models (deepseek-r1) ignore think=false; an empty think block
-            # as the start of the reply skips the (often minutes-long) reasoning.
+            # as the start of the reply skips the reasoning.
             body["messages"] = [*messages, {"role": "assistant", "content": "<think>\n\n</think>\n\n"}]
-        try:
-            data = _post(f"{base}/api/chat", body, {})
-        except ProviderError as e:
-            if "think" not in str(e).lower():
-                raise
-            body.pop("think")  # model has no thinking mode
-            data = _post(f"{base}/api/chat", body, {})
+        data = _post_with_optional(f"{base}/api/chat", body, {}, "think", base, model)
         return _clean(data["message"]["content"])
 
     if kind == "openai":
         headers = {"Authorization": f"Bearer {key}"} if key else {}
-        data = _post(f"{base}/chat/completions", {"model": model, "messages": messages}, headers)
+        body = {"model": model, "messages": messages, "reasoning_effort": effort}
+        data = _post_with_optional(f"{base}/chat/completions", body, headers, "reasoning_effort", base, model)
         try:
             return _clean(data["choices"][0]["message"]["content"])
         except (KeyError, IndexError, TypeError):
@@ -138,12 +161,14 @@ def chat(cfg: dict, messages: list[dict]) -> str:
                 convo[-1]["content"] += "\n\n" + m["content"]
             else:
                 convo.append({"role": m["role"], "content": m["content"]})
-        data = _post(
-            f"{base}/v1/messages",
-            {"model": model, "system": system, "messages": convo, "max_tokens": 4096},
-            {"x-api-key": key, "anthropic-version": "2023-06-01"},
-        )
-        return _clean("".join(b.get("text", "") for b in data.get("content", [])))
+        body = {"model": model, "system": system, "messages": convo, "max_tokens": 4096}
+        budget = ANTHROPIC_THINKING.get(effort)
+        if budget:
+            body["thinking"] = {"type": "enabled", "budget_tokens": budget}
+            body["max_tokens"] = budget + 4096
+        data = _post_with_optional(f"{base}/v1/messages", body,
+                                   {"x-api-key": key, "anthropic-version": "2023-06-01"}, "thinking", base, model)
+        return _clean("".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text"))
 
     raise ProviderError(f"Unknown provider kind: {kind}")
 
