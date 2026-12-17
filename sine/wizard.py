@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import config, providers
+from .login import KeyRow
 
 WELCOME, LOCAL, CLOUD, FINISH = range(4)
 
@@ -210,13 +211,14 @@ class CloudPage(QWizardPage):
         super().__init__()
         self.cfg = cfg
         self.setTitle("Cloud model")
-        self.setSubTitle("Paste an API key from your provider. It's stored only on this PC.")
+        self.setSubTitle("Log in to your provider or paste an API key. It's stored only on this PC.")
         f = QFormLayout(self)
         self.preset = QComboBox()
         self.preset.addItems([n for n, p in config.PRESETS.items() if p["kind"] != "ollama"])
         self.base = QLineEdit()
-        self.key = QLineEdit()
-        self.key.setEchoMode(QLineEdit.Password)
+        self.key_row = KeyRow()
+        self.key_row.connected.connect(self.on_connected)
+        self.key = self.key_row.edit
         self.model = QComboBox()
         self.model.setEditable(True)
         fetch = QPushButton("List models")
@@ -230,7 +232,7 @@ class CloudPage(QWizardPage):
         self.result.setWordWrap(True)
         f.addRow("Provider", self.preset)
         f.addRow("Base URL", self.base)
-        f.addRow("API key", self.key)
+        f.addRow("API key", self.key_row)
         f.addRow("Model", mrow)
         f.addRow(self.test_btn, self.result)
         self.preset.currentTextChanged.connect(self.on_preset)
@@ -246,6 +248,11 @@ class CloudPage(QWizardPage):
         self.model.clear()
         self.model.setCurrentText(pr["model"])
         self.key.setText(self.cfg.get("api_keys", {}).get(name, ""))
+        self.key_row.set_preset(name)
+
+    def on_connected(self, _preset: str):
+        self.fetch()
+        self.test()
 
     def current(self) -> dict:
         name = self.preset.currentText()

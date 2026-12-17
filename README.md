@@ -15,7 +15,14 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
 Needs Python 3.10+. The first launch opens a setup wizard that helps you pick and download a local model
-(it shows which ones fit your GPU) or enter an API key.
+(it shows which ones fit your GPU) or connect a cloud provider.
+
+To connect a cloud provider, click **Log in…** next to the API key, in the wizard or in Settings:
+
+- **OpenRouter:** you sign in in your browser and click Authorize, and Sine gets a key for your account
+  automatically.
+- **OpenAI, DeepSeek, Anthropic, Gemini, Groq:** these don't let other apps sign you in, so Sine opens your
+  provider's API-keys page. Create a key and copy it, and Sine picks it up from the clipboard and tests it.
 
 ## Using it
 

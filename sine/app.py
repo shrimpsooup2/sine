@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 
 from . import config, providers, tools
 from .agent import Agent
+from .login import KeyRow
 from .wizard import SetupWizard
 
 IDLE, PROMPT, THINKING, REPLY = "idle", "prompt", "thinking", "reply"
@@ -1206,8 +1207,10 @@ class SettingsDialog(QDialog):
         self.preset.addItems(list(config.PRESETS))
         self.preset.setCurrentText(cfg.get("preset", "Ollama (local)"))
         self.base = QLineEdit(cfg.get("base_url", ""))
-        self.key = QLineEdit(self.keys.get(cfg.get("preset", ""), ""))
-        self.key.setEchoMode(QLineEdit.Password)
+        self.key_row = KeyRow(self.keys.get(cfg.get("preset", ""), ""))
+        self.key_row.set_preset(self.preset.currentText())
+        self.key_row.connected.connect(lambda _: self.refresh_models())
+        self.key = self.key_row.edit
         self.key.setPlaceholderText("not needed for local models")
         self.model = QComboBox()
         self.model.setEditable(True)
@@ -1232,7 +1235,7 @@ class SettingsDialog(QDialog):
 
         f.addRow("Provider", self.preset)
         f.addRow("Base URL", self.base)
-        f.addRow("API key", self.key)
+        f.addRow("API key", self.key_row)
         f.addRow("Model", mrow)
         f.addRow("Effort", self.effort)
         f.addRow("Context (Ollama)", self.ctx)
@@ -1260,6 +1263,7 @@ class SettingsDialog(QDialog):
         self.model.clear()
         self.model.setCurrentText(self.cfg.get("models", {}).get(name) or pr["model"])
         self.key.setText(self.keys.get(name, ""))
+        self.key_row.set_preset(name)
         self.sync_enabled()
 
     def current(self) -> dict:
