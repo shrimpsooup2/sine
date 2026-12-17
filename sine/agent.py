@@ -119,25 +119,38 @@ def strip_tool_blocks(text: str) -> str:
     return FENCE_RE.sub("", text).strip()
 
 
+def _failed(out: str) -> bool:
+    return out.startswith("ERROR") or out.startswith("The user said NO") or bool(re.match(r"exit code [1-9]", out))
+
+
 class Agent:
     """Callbacks (all may be called from the worker thread):
-    on_status(str)        short progress text ("opening spotify…")
+    on_activity()         `log` changed (what Sine is doing right now)
     confirm(str) -> bool  ask the user to approve a risky action
     show(kind, path)      display a panel (file browser / image) with the reply
+
+    `log` holds the current request's steps as (kind, text): kind is "say" (the model's own
+    words between actions), "do" (an action starting) or "fail" (an action that went wrong).
     """
 
-    def __init__(self, get_config, on_status, confirm, show):
+    def __init__(self, get_config, on_activity, confirm, show):
         self.get_config = get_config
-        self.on_status = on_status
+        self.on_activity = on_activity
         self.hooks = {"confirm": confirm, "show": show}
         self.history: list[dict] = []
+        self.log: list[tuple[str, str]] = []
         self.cancel = threading.Event()
+
+    def note(self, kind: str, text: str):
+        self.log.append((kind, text))
+        self.on_activity()
 
     def reset(self):
         self.history.clear()
 
     def run(self, user_text: str) -> str:
         self.cancel.clear()
+        self.log = []
         cfg = self.get_config()
         self.history.append({"role": "user", "content": user_text})
         self.history = self.history[-HISTORY_LIMIT:]
@@ -148,7 +161,6 @@ class Agent:
         repeats = 0
         nudges = 0
         for _ in range(MAX_STEPS):
-            self.on_status("thinking…")
             reply = providers.chat(cfg, [{"role": "system", "content": system_prompt()}, *self.history])
             if self.cancel.is_set():
                 return "Okay, stopped."
@@ -158,6 +170,7 @@ class Agent:
                 fake = unbacked_claims(reply, used)
                 if fake and nudges < MAX_NUDGES:
                     nudges += 1
+                    self.note("say", "hold on, I said I did something I didn't. Doing it for real…")
                     self.history.append({"role": "user", "content": (
                         f"(automatic check, not the user) Your reply says \"{', '.join(fake)}\", but no tool did that, "
                         "so it did NOT happen. If the user asked for it, do it now with a ```tool block. If you were "
@@ -167,6 +180,9 @@ class Agent:
                     reply += ("\n\n*(heads up: I said that, but I didn't actually do it. My model skipped the step; "
                               "try asking again, or pick a stronger model in Settings.)*")
                 return reply or "(no reply)"
+            prose = strip_tool_blocks(reply)
+            if prose:
+                self.note("say", prose if len(prose) <= 300 else prose[:299] + "…")
             results = []
             for c in calls:
                 if self.cancel.is_set():
@@ -183,11 +199,13 @@ class Agent:
                     results.append(f"[{name}] You ALREADY ran exactly this; result was: {done[key][:300]}\n"
                                    "Do not repeat it. Do the next step, or reply to the user if the task is done.")
                     continue
-                self.on_status(_describe(name, args))
+                self.note("do", _describe(name, args))
                 out = tools.call(name, args, self.hooks)
                 done[key] = out
-                if not (out.startswith("ERROR") or out.startswith("The user said NO")
-                        or re.match(r"exit code [1-9]", out)):
+                if _failed(out):
+                    lines = [ln for ln in out.splitlines() if ln.strip() and not ln.startswith(("exit code", "STDERR"))]
+                    self.note("fail", (lines[0] if lines else out)[:160])
+                else:
                     used.add(name)  # only successful calls can back up "I did it"
                 results.append(f"[{name} result]\n{out}")
             self.history.append({"role": "user", "content": (
@@ -211,4 +229,4 @@ def _describe(name, args) -> str:
     if name == "run_python":
         first = ""
     text = f"{label} {first}".strip()
-    return text if len(text) <= 48 else text[:47] + "…"
+    return text if len(text) <= 120 else text[:119] + "…"

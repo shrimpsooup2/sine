@@ -1,5 +1,6 @@
 """Sine: the desktop buddy window, tray icon, settings and @sine hotword."""
 import ctypes
+import html
 import math
 import os
 import random
@@ -22,6 +23,8 @@ from .agent import Agent
 from .wizard import SetupWizard
 
 IDLE, PROMPT, THINKING, REPLY = "idle", "prompt", "thinking", "reply"
+PEEK = "peek"  # still working; the sine mouth is opened to show what it's doing
+PEEK_MAX_TEXT_H = 220
 
 # Body sizes (logical px), proportions taken from the sketches.
 IDLE_W, IDLE_H = 230, 56
@@ -154,7 +157,7 @@ def set_startup(on: bool) -> None:
 
 # ------------------------------------------------------------------ worker bridge
 class Bridge(QObject):
-    status = Signal(str)
+    activity = Signal()
     done = Signal(str)
     failed = Signal(str)
     confirm_req = Signal(str, object)
@@ -283,7 +286,8 @@ class Sine(QWidget):
         self.setWindowTitle("Sine")
         self.cfg = config.load()
         self.state = IDLE
-        self.last_status = ""
+        self.peek_timer = QTimer(self, singleShot=True, timeout=self.toggle_peek)
+        self.swallow_release = False  # the release that follows a double-click isn't a click
         self.t0 = time.time()
         self.shape_seed = 1
         self.face = {}
@@ -305,13 +309,13 @@ class Sine(QWidget):
         self.rects: dict[str, QRectF] = {}
 
         self.bridge = Bridge()
-        self.bridge.status.connect(self.on_status)
+        self.bridge.activity.connect(self.on_activity)
         self.bridge.done.connect(self.on_done)
         self.bridge.failed.connect(self.on_failed)
         self.bridge.confirm_req.connect(self.on_confirm)
         self.bridge.hotword.connect(self.on_hotword)
         self.bridge.panel.connect(self.on_panel)
-        self.agent = Agent(lambda: dict(self.cfg), self.bridge.status.emit, self.confirm_from_worker,
+        self.agent = Agent(lambda: dict(self.cfg), self.bridge.activity.emit, self.confirm_from_worker,
                            self.bridge.panel.emit)
 
         self.entry = QPlainTextEdit(self)
@@ -390,6 +394,8 @@ class Sine(QWidget):
             return THINK_W, THINK_H
         if self.state == REPLY:
             return REPLY_W, REPLY_TOP + self.reply_text_h + self.panel_h() + 26
+        if self.state == PEEK:
+            return REPLY_W, REPLY_TOP + self.reply_text_h + 30
         return IDLE_W, IDLE_H
 
     def panel_h(self) -> int:
@@ -466,9 +472,9 @@ class Sine(QWidget):
             b = self.local(self.rects["bubble"])
             self.entry.setGeometry(QRect(int(b.left() + 18), int(b.top() + 14), int(b.width() - 36),
                                          int(self.bubble_text_h() + 4)))
-        if self.state == REPLY:
+        if self.state in (REPLY, PEEK):
             b = self.local(self.rects["body"])
-            x, y, w = int(b.left() + 22), int(b.top() + REPLY_TOP + 8), int(b.width() - 44)
+            x, y, w = int(b.left() + 22), int(b.top() + REPLY_TOP + 10), int(b.width() - 44)
             self.reply.setVisible(self.reply_text_h > 0)
             self.reply.setGeometry(x, y, w, self.reply_text_h)
             if self.panel:
@@ -483,7 +489,7 @@ class Sine(QWidget):
     def set_state(self, s: str):
         self.state = s
         self.entry.setVisible(s == PROMPT)
-        self.reply.setVisible(s == REPLY)
+        self.reply.setVisible(s in (REPLY, PEEK))
         if s != REPLY and self.panel:
             self.panel.deleteLater()
             self.panel = None
@@ -547,18 +553,16 @@ class Sine(QWidget):
             eye(0.33, 0.42)
             eye(0.6, 0.47)
             t = time.time() - self.t0
-            my = y0 + 0.74 * h
-            amp = 3.6 + 1.6 * math.sin(0.9 * t + f["p"][1]) + 0.8 * math.sin(2.3 * t)
-            k, wv, ph = f["k"], f["w"], f["p"]
-            pts = []
-            for i in range(49):
-                u = i / 48
-                env = math.sin(math.pi * u) ** 0.6
-                y = (math.sin(u * k[0] + wv[0] * t + ph[0])
-                     + 0.45 * math.sin(u * k[1] + wv[1] * t + ph[1])
-                     + 0.35 * math.sin(u * k[2] + wv[2] * t + ph[2]))
-                pts.append((xa + (xb - xa) * u, my + amp * env * y))
-            mouth(pts, 0.35)
+            mouth(self.sine_line(xa, xb, y0 + 0.74 * h, t), 0.35)
+        elif self.state == PEEK:  # the same sine mouth, opened up around what it's doing
+            eye(0.36, 16 / h)
+            eye(0.6, 19 / h)
+            t = time.time() - self.t0
+            l, r = x0 + 14, x0 + w - 14
+            top = self.sine_line(l, r, y0 + REPLY_TOP, t, ends=0.45)
+            bottom = self.sine_line(l, r, y0 + h - 16, t + 1.7, ends=0.45, flip=True)
+            p.setBrush(PAPER)
+            p.drawPath(path_through(jittered_line(top + bottom[::-1], rng, 0.3, step=6), close=True))
         elif self.state == PROMPT:  # eyes glance toward the ear / bubble
             ex = 0.2 if self.ear_side == "left" else 0.55
             eye(ex + rng.uniform(-0.01, 0.01), 0.42)
@@ -571,6 +575,24 @@ class Sine(QWidget):
             p.setBrush(PAPER)
             p.drawPath(inner)
         p.end()
+
+    def sine_line(self, xa, xb, my, t, ends=0.0, flip=False):
+        """Sine's wavy mouth: a few detuned, drifting sines so it never looks like a perfect one.
+
+        ends: how much the wave still moves at the two ends (0 = pinned like the closed mouth)."""
+        f = self.face
+        amp = 3.6 + 1.6 * math.sin(0.9 * t + f["p"][1]) + 0.8 * math.sin(2.3 * t)
+        k, wv, ph = f["k"], f["w"], f["p"]
+        sign = -1 if flip else 1
+        pts = []
+        for i in range(49):
+            u = i / 48
+            env = ends + (1 - ends) * math.sin(math.pi * u) ** 0.6
+            y = (math.sin(u * k[0] + wv[0] * t + ph[0])
+                 + 0.45 * math.sin(u * k[1] + wv[1] * t + ph[1])
+                 + 0.35 * math.sin(u * k[2] + wv[2] * t + ph[2]))
+            pts.append((xa + (xb - xa) * u, my + sign * amp * env * y))
+        return pts
 
     def paint_ear(self, p: QPainter, rng):
         b = self.rects["body"]
@@ -619,13 +641,13 @@ class Sine(QWidget):
 
     def on_tick(self):
         now = time.time()
-        dirty = self.state == THINKING  # the wave moves every frame
+        dirty = self.state in (THINKING, PEEK)  # the wave moves every frame
         if self.state == IDLE and now > self.next_face:
             if self.next_face:
                 self.new_face()
             self.next_face = now + random.uniform(3.5, 8)
             dirty = True
-        if self.state == THINKING and now > self.next_face:
+        if self.state in (THINKING, PEEK) and now > self.next_face:
             self.reshape()
             self.next_face = now + random.uniform(2, 3.5)
         if now > self.next_blink and self.state in (IDLE, PROMPT, REPLY):
@@ -658,6 +680,9 @@ class Sine(QWidget):
             self.relayout()
 
     def mouseReleaseEvent(self, e):
+        if self.swallow_release:
+            self.swallow_release = False
+            return
         if e.button() != Qt.LeftButton or self.drag_from is None:
             return
         self.drag_from = None
@@ -675,9 +700,39 @@ class Sine(QWidget):
             self.open_prompt()
         elif self.state == PROMPT:
             self.entry.setFocus()
+        elif self.state in (THINKING, PEEK):
+            # wait out the double-click interval: a double-click means "stop" instead
+            self.peek_timer.start(QApplication.styleHints().mouseDoubleClickInterval())
+
+    def toggle_peek(self):
+        if self.state == THINKING:
+            self.set_state(PEEK)
+            self.refresh_peek()
+        elif self.state == PEEK:
+            self.set_state(THINKING)
+
+    def refresh_peek(self):
+        rows = []
+        for kind, text in list(self.agent.log):
+            t = html.escape(text)
+            rows.append({"say": f"<p style='color:#666'><i>{t}</i></p>",
+                         "do": f"<p>→ {t}</p>",
+                         "fail": f"<p style='color:#a33'>&nbsp;&nbsp;✗ {t}</p>"}[kind])
+        if not rows:
+            rows.append("<p style='color:#666'><i>thinking about it…</i></p>")
+        self.reply.setHtml("".join(rows))
+        doc = self.reply.document().clone(self)
+        doc.setTextWidth(REPLY_W - 44 - 8)
+        self.reply_text_h = int(min(PEEK_MAX_TEXT_H, max(28, doc.size().height() + 6)))
+        doc.deleteLater()
+        self.relayout()
+        sb = self.reply.verticalScrollBar()
+        sb.setValue(sb.maximum())  # newest step in view
 
     def mouseDoubleClickEvent(self, e):
-        if e.button() == Qt.LeftButton and self.state == THINKING:
+        if e.button() == Qt.LeftButton and self.state in (THINKING, PEEK):
+            self.peek_timer.stop()
+            self.swallow_release = True
             self.stop()
 
     def stop(self):
@@ -708,8 +763,15 @@ class Sine(QWidget):
             if t == ev.Type.FocusOut and not self.entry.toPlainText().strip() and self.state == PROMPT:
                 QTimer.singleShot(150, self._collapse_empty_prompt)
         elif obj is self.reply.viewport() and t == ev.Type.MouseButtonRelease:
-            if not self.reply.textCursor().hasSelection() and not self.reply.anchorAt(ev.position().toPoint()):
-                self.open_prompt()
+            if self.swallow_release:
+                self.swallow_release = False
+            elif not self.reply.textCursor().hasSelection() and not self.reply.anchorAt(ev.position().toPoint()):
+                self.clicked()
+        elif obj is self.reply.viewport() and t == ev.Type.MouseButtonDblClick and self.state == PEEK:
+            self.peek_timer.stop()
+            self.swallow_release = True
+            self.stop()
+            return True
         return False
 
     def _collapse_empty_prompt(self):
@@ -770,10 +832,10 @@ class Sine(QWidget):
 
         threading.Thread(target=work, daemon=True).start()
 
-    def on_status(self, s: str):
-        if s != self.last_status:
-            self.reshape()  # every action gets a freshly drawn box
-        self.last_status = s
+    def on_activity(self):
+        self.reshape()  # every action gets a freshly drawn box
+        if self.state == PEEK:
+            self.refresh_peek()
         self.update()
 
     def show_reply(self, text: str, markdown=True, panel: tuple[str, str] | None = None):

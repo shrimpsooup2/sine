@@ -24,12 +24,14 @@ Needs Python 3.10+. The first launch opens a setup wizard that helps you pick an
 | Click Sine | an ear pops out with a speech bubble; type, press Enter (Shift+Enter for a new line) |
 | Type `@sine` anywhere | same, from any app (the `@sine` you typed is erased) |
 | Drag Sine | moves it; the speech bubble opens toward whichever side of the screen has room |
-| Double-click while it's thinking | stop |
+| Click while it's working | its wavy mouth opens to show what it's doing right now; click again to close |
+| Double-click while it's working | stop |
 | Right-click / tray icon | browse files, new chat, settings, setup wizard, memory, workspace, start with Windows, quit |
 | Esc | close the bubble or reply |
 
-Faces: idle (flat mouth), thinking (wavy sine mouth), replying (mouth opens into a box holding the answer, and
-any folder or picture Sine shows you), listening (ear + speech bubble).
+Faces: idle (flat mouth), thinking (wavy sine mouth, which opens up to show its steps when you click it),
+replying (mouth opens into a box holding the answer, and any folder or picture Sine shows you), listening
+(ear + speech bubble).
 
 ## What it can do
 
